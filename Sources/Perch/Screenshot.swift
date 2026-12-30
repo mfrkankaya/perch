@@ -169,13 +169,14 @@ final class Screenshotter {
         shelf.add(url)
     }
 
-    static func copy(_ url: URL) {
-        guard let data = try? Data(contentsOf: url) else { return }
+    @discardableResult
+    static func copy(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
         let pb = NSPasteboard.general
         pb.clearContents()
         let item = NSPasteboardItem()
         item.setData(data, forType: .png)
-        pb.writeObjects([item])
+        return pb.writeObjects([item])
     }
 }
 
@@ -185,8 +186,7 @@ struct ShotItem: Identifiable, Equatable {
     let id = UUID()
     let url: URL
     let thumbnail: NSImage
-    var savedTo: URL?
-    static func == (a: ShotItem, b: ShotItem) -> Bool { a.id == b.id && a.savedTo == b.savedTo }
+    static func == (a: ShotItem, b: ShotItem) -> Bool { a.id == b.id }
 }
 
 @MainActor
@@ -198,7 +198,6 @@ final class Shelf: ObservableObject {
     private var panel: NSPanel?
     private var monitors: [Any] = []
     private var hideWork: DispatchWorkItem?
-    private let maxItems = 8
     static let cardWidth: CGFloat = 220
     static let layoutAnimation = Animation.spring(response: 0.42, dampingFraction: 0.82)
 
@@ -208,10 +207,6 @@ final class Shelf: ObservableObject {
         showPanel()
         withAnimation(Self.layoutAnimation) {
             items.append(item)
-            while items.count > maxItems {
-                let old = items.removeFirst()
-                try? FileManager.default.removeItem(at: old.url)
-            }
         }
         scheduleAutoClose(item.id)
     }
@@ -238,29 +233,22 @@ final class Shelf: ObservableObject {
         }, completionHandler: { completion?() })
     }
 
-    @discardableResult
-    func save(_ item: ShotItem) -> URL? {
+    func save(_ item: ShotItem) -> Bool {
         let folder = URL(fileURLWithPath: UserDefaults.standard.string(forKey: Keys.saveFolder) ?? FS.home + "/Desktop")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let dest = FS.uniqueURL(in: folder, name: item.url.lastPathComponent)
-        guard (try? FileManager.default.copyItem(at: item.url, to: dest)) != nil else { return nil }
-        markSaved(item, dest)
-        return dest
+        return (try? FileManager.default.copyItem(at: item.url, to: dest)) != nil
     }
 
-    func saveAs(_ item: ShotItem) {
+    func saveAs(_ item: ShotItem) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = item.url.lastPathComponent
         panel.allowedContentTypes = [.png]
         panel.level = .statusBar + 1
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        guard panel.runModal() == .OK, let dest = panel.url else { return false }
         try? FileManager.default.removeItem(at: dest)
-        if (try? FileManager.default.copyItem(at: item.url, to: dest)) != nil { markSaved(item, dest) }
-    }
-
-    private func markSaved(_ item: ShotItem, _ dest: URL) {
-        if let i = items.firstIndex(where: { $0.id == item.id }) { items[i].savedTo = dest }
+        return (try? FileManager.default.copyItem(at: item.url, to: dest)) != nil
     }
 
     private func scheduleAutoClose(_ id: UUID) {
@@ -286,7 +274,8 @@ final class Shelf: ObservableObject {
     // MARK: Panel
 
     /// A fixed, full-height transparent strip on the left edge. It never resizes (resizing
-    /// is what made cards slide down from the top); cards stack from the bottom inside it.
+    /// is what made cards slide down from the top); cards stack from the bottom inside it
+    /// and scroll once they no longer fit.
     private func showPanel() {
         hideWork?.cancel()
         let mouse = NSEvent.mouseLocation
@@ -305,7 +294,11 @@ final class Shelf: ObservableObject {
             p.acceptsMouseMovedEvents = true
             p.ignoresMouseEvents = true
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            p.contentView = FirstMouseHostingView(rootView: ShelfView(shelf: self))
+            let host = FirstMouseHostingView(rootView: ShelfView(shelf: self))
+            // Otherwise the hosting view grows the panel to fit its content, pushing
+            // the top of a long stack (and "Close all") off the screen.
+            host.sizingOptions = []
+            p.contentView = host
             panel = p
             startTrackingMouse()
         } else if panel?.frame != frame {
@@ -357,24 +350,54 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 struct ShelfView: View {
     @ObservedObject var shelf: Shelf
 
+    private let spacing: CGFloat = 10
+    private let inset: CGFloat = 14
+    private var showsClearAll: Bool { shelf.items.count > 1 }
+
+    /// The list's natural height: the scroll view hugs it until it runs out of screen.
+    private var listHeight: CGFloat {
+        guard !shelf.items.isEmpty else { return 0 }
+        let cards = shelf.items.reduce(0) { $0 + ShotCard.height(for: $1) }
+        return cards + spacing * CGFloat(shelf.items.count - 1) + (showsClearAll ? spacing : inset) + inset
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if shelf.items.count > 1 {
+        VStack(alignment: .leading, spacing: 0) {
+            if showsClearAll {
                 Button { shelf.clear() } label: { Label(L("Tümünü kapat"), systemImage: "xmark") }
                     .buttonStyle(DuskButton(kind: .secondary))
                     .background(Capsule().fill(Dusk.night.opacity(0.85)))
                     .environment(\.colorScheme, .dark)
+                    .padding([.top, .horizontal], inset)
                     .transition(.opacity)
             }
-            ForEach(shelf.items) { item in
-                ShotCard(item: item, shelf: shelf)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .bottom).combined(with: .opacity),
-                        removal: .move(edge: .leading).combined(with: .opacity)
-                    ))
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: spacing) {
+                        ForEach(shelf.items) { item in
+                            ShotCard(item: item, shelf: shelf)
+                                .id(item.id)
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .bottom).combined(with: .opacity),
+                                    removal: .move(edge: .leading).combined(with: .opacity)
+                                ))
+                        }
+                    }
+                    .padding(.top, showsClearAll ? spacing : inset)
+                    .padding([.bottom, .horizontal], inset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.never)
+                .scrollBounceBehavior(.basedOnSize)
+                .defaultScrollAnchor(.bottom)
+                // Bring a new shot into view even if the user had scrolled up.
+                .onChange(of: shelf.items.last?.id) { _, id in
+                    guard let id else { return }
+                    withAnimation(Shelf.layoutAnimation) { proxy.scrollTo(id, anchor: .bottom) }
+                }
             }
+            .frame(maxHeight: listHeight)
         }
-        .padding(14)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shelf.contentRect = $0 }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
     }
@@ -386,11 +409,13 @@ struct ShotCard: View {
     @State private var hover = false
     @State private var toast: String?
 
-    private var width: CGFloat { 220 }
-    private var height: CGFloat {
+    private var width: CGFloat { Shelf.cardWidth }
+    private var height: CGFloat { Self.height(for: item) }
+
+    static func height(for item: ShotItem) -> CGFloat {
         let s = item.thumbnail.size
         guard s.width > 0 else { return 120 }
-        return min(220, max(70, width * s.height / s.width))
+        return min(220, max(70, Shelf.cardWidth * s.height / s.width))
     }
 
     var body: some View {
@@ -405,23 +430,20 @@ struct ShotCard: View {
                 Color.black.opacity(0.38)
                 VStack {
                     HStack {
-                        if item.savedTo != nil {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                                .help(L("Kaydedildi"))
-                        }
                         Spacer()
                         iconButton("xmark", help: L("Kapat")) { shelf.remove(item) }
                     }
                     Spacer()
                     HStack(spacing: 6) {
                         pill(L("Kopyala"), "doc.on.doc") {
-                            Screenshotter.copy(item.url)
-                            flash(L("Kopyalandı"))
+                            if Screenshotter.copy(item.url) { finish(L("Kopyalandı")) }
                         }
                         pill(L("Kaydet"), "square.and.arrow.down") {
-                            if shelf.save(item) != nil { flash(L("Kaydedildi")) }
+                            if shelf.save(item) { finish(L("Kaydedildi")) }
                         }
-                        iconButton("ellipsis", help: L("Farklı kaydet…")) { shelf.saveAs(item) }
+                        iconButton("ellipsis", help: L("Farklı kaydet…")) {
+                            if shelf.saveAs(item) { finish(L("Kaydedildi")) }
+                        }
                     }
                 }
                 .padding(8)
@@ -436,6 +458,7 @@ struct ShotCard: View {
             }
         }
         .frame(width: width, height: height)
+        .allowsHitTesting(toast == nil) // no second copy/save while it's on its way out
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.25), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
@@ -448,9 +471,10 @@ struct ShotCard: View {
         .help(L("Sürükle-bırak · çift tıkla aç"))
     }
 
-    private func flash(_ text: String) {
+    /// Confirms the action on the card, then drops it from the stack.
+    private func finish(_ text: String) {
         withAnimation { toast = text }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { withAnimation { toast = nil } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { shelf.remove(item) }
     }
 
     private func pill(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {

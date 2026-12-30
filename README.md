@@ -44,6 +44,7 @@ Perch replaces a handful of single-purpose utilities with one small app that liv
 - **⇧⌘4** captures an area (press Space to pick a window); **⇧⌘3** captures the full screen. Both shortcuts are rebindable.
 - Every capture is **copied to the clipboard** and lands in a **stack in the bottom-left corner**:
   - **Copy**, **Save** (to a folder you choose), **Save As…**, or **drag & drop** anywhere.
+  - Copying or saving a shot removes it from the stack; the stack scrolls when it outgrows the screen.
   - Double-click to open, × to dismiss.
 - The stack animates in from the bottom, slides away to the left, and fades out while you take the next shot.
 
